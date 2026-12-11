@@ -133,8 +133,48 @@ async function main() {
 
     initPathfinding();
 
+    let browser: any = null;
+    const pages: any[] = [];
+    const pageByName = new Map<string, any>();
+    let shuttingDown = false;
+    const shutdown = async (signal: string, code = 0) => {
+        if (shuttingDown) return;
+        shuttingDown = true;
+        const startedAt = Date.now();
+        health.phase = 'stopping';
+        if (browser) health.browserClosedAt ??= startedAt;
+        pulse();
+        emit('party', 'info', { summary: `${signal}: shutting down` });
+        for (const a of agents.values()) a.stop();
+        if (!browser) {
+            health.phase = 'stopped';
+            clearInterval(heartbeat); pulse();
+            process.exit(code);
+        }
+        await sleep(1500);
+        // Closing the clients logs the characters out, which is when the server saves them.
+        for (const p of pages) await p.close().catch(() => {});
+        await browser.close().catch(() => {});
+        // The server logs a disconnected player out (and saves) after ~100s of silence.
+        emit('party', 'info', { summary: 'waiting for the server to save the characters (up to 150s)...' });
+        const fresh = (name: string) => {
+            const f = join(SAVES, `${name}.sav`);
+            return existsSync(f) && statSync(f).mtimeMs >= startedAt;
+        };
+        const expected = agents.size ? [...agents.keys()] : names;
+        for (let t = 0; t < 150 && !expected.every(fresh); t++) await sleep(1000);
+        for (const name of expected) emit(name, 'info', { summary: fresh(name) ? 'save written' : 'WARNING: no fresh save file found' });
+        await stopPortraits();
+        await closePublisher();
+        if (expected.every(fresh)) health.phase = 'stopped';
+        clearInterval(heartbeat); pulse();
+        process.exit(code);
+    };
+    process.on('SIGINT', () => shutdown('SIGINT'));
+    process.on('SIGTERM', () => shutdown('SIGTERM'));
+
     const puppeteer: any = (await import(join(RS, 'node_modules', 'puppeteer'))).default;
-    const browser = await puppeteer.launch({
+    browser = await puppeteer.launch({
         headless: true,
         args: [
             '--no-sandbox',
@@ -146,7 +186,13 @@ async function main() {
         ]
     });
 
-    health.browserEndpoint = browser.wsEndpoint(); pulse();
+    health.browserEndpoint = browser.wsEndpoint();
+    health.browserPid = browser.process()?.pid;
+    pulse();
+    if (shuttingDown) {
+        await browser.close().catch(() => {});
+        return;
+    }
 
     /** Logs the character in on a page (a fresh tab or a reload) and caps how often the client redraws. */
     const openGame = async (page: any, username: string, password: string) => {
@@ -165,9 +211,8 @@ async function main() {
         }, DRAW_FPS);
     };
 
-    const pages: any[] = [];
-    const pageByName = new Map<string, any>();
     for (const c of chars) {
+        if (shuttingDown) return;
         const password = ensureAccount(c.username);
         const page = await browser.newPage();
         await page.setViewport({ width: 765, height: 503 });
@@ -199,35 +244,6 @@ async function main() {
         lastWoken.set(a.name, Date.now());
         a.interrupt(`${p.from} posted to you on the board (#${p.id}): "${p.text}". Reply only if it needs an answer.`);
     });
-
-    let shuttingDown = false;
-    const shutdown = async (signal: string, code = 0) => {
-        if (shuttingDown) return;
-        shuttingDown = true;
-        health.phase = 'stopping'; pulse();
-        emit('party', 'info', { summary: `${signal}: shutting down` });
-        const startedAt = Date.now();
-        for (const a of agents.values()) a.stop();
-        await sleep(1500);
-        // Closing the clients logs the characters out, which is when the server saves them.
-        for (const p of pages) await p.close().catch(() => {});
-        await browser.close().catch(() => {});
-        // The server logs a disconnected player out (and saves) after ~100s of silence.
-        emit('party', 'info', { summary: 'waiting for the server to save the characters (up to 150s)...' });
-        const fresh = (name: string) => {
-            const f = join(SAVES, `${name}.sav`);
-            return existsSync(f) && statSync(f).mtimeMs >= startedAt;
-        };
-        for (let t = 0; t < 150 && ![...agents.keys()].every(fresh); t++) await sleep(1000);
-        for (const name of agents.keys()) emit(name, 'info', { summary: fresh(name) ? 'save written' : 'WARNING: no fresh save file found' });
-        await stopPortraits();
-        await closePublisher();
-        if ([...agents.keys()].every(fresh)) health.phase = 'stopped';
-        clearInterval(heartbeat); pulse();
-        process.exit(code);
-    };
-    process.on('SIGINT', () => shutdown('SIGINT'));
-    process.on('SIGTERM', () => shutdown('SIGTERM'));
 
     // A sleeping machine freezes this process without closing its connections: on waking, the
     // browser tabs, the store link and the game sockets are all stale. Exiting non-zero lets

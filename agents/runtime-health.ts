@@ -10,6 +10,8 @@ export interface ControllerHealth {
     run: string;
     bots: string[];
     browserEndpoint?: string;
+    browserPid?: number;
+    browserClosedAt?: number;
 }
 export function readJson<T>(file: string): T | null {
     try { return JSON.parse(readFileSync(file, 'utf8')); } catch { return null; }
